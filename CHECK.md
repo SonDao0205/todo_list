@@ -17,11 +17,11 @@ Có ba migration do `drizzle-kit generate` sinh ra, mỗi migration một commit
 
 ```
 $ git log --oneline -- drizzle/0000_create_users_and_todos.sql
-$(await run("git log --oneline -- drizzle/0000_create_users_and_todos.sql"))
+53a1e15 Add Drizzle schema and initial migration for users and todos
 $ git log --oneline -- drizzle/0001_create_todo_events.sql
-$(await run("git log --oneline -- drizzle/0001_create_todo_events.sql"))
+dd06c35 Add todo_events table migration
 $ git log --oneline -- drizzle/0002_add_todos_user_id_index.sql
-$(await run("git log --oneline -- drizzle/0002_add_todos_user_id_index.sql"))
+adde833 Add composite index on todos(user_id, id)
 ```
 
 Mỗi file SQL chỉ có đúng một commit tạo ra nó. Không có migration `down`. Việc đổi schema (thêm bảng `todo_events`, thêm index) đều là migration mới.
