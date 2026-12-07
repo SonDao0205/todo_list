@@ -1,5 +1,6 @@
 import { relations } from "drizzle-orm";
 import {
+  index,
   integer,
   pgTable,
   serial,
@@ -17,17 +18,22 @@ export const users = pgTable("users", {
     .defaultNow(),
 });
 
-export const todos = pgTable("todos", {
-  id: serial("id").primaryKey(),
-  userId: integer("user_id")
-    .notNull()
-    .references(() => users.id, { onDelete: "cascade" }),
-  title: text("title").notNull(),
-  description: text("description").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export const todos = pgTable(
+  "todos",
+  {
+    id: serial("id").primaryKey(),
+    userId: integer("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    description: text("description").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  // Every todo query filters by owner and most order by id.
+  (table) => [index("todos_user_id_id_idx").on(table.userId, table.id)],
+);
 
 export const usersRelations = relations(users, ({ many }) => ({
   todos: many(todos),
