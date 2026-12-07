@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { createApp } from "./app.js";
-import { JsonStore } from "./store.js";
+import { Redis } from "ioredis";
+import { createDatabase } from "./db/client.js";
+import { DEFAULT_CACHE_TTL_SECONDS, TodoStore } from "./store.js";
 
 const configSchema = z.object({
   JWT_SECRET: z.string().min(32),
@@ -11,7 +13,13 @@ const configSchema = z.object({
     .transform(Number)
     .pipe(z.int().min(1).max(65_535))
     .default(3000),
-  DATA_FILE: z.string().trim().min(1).default("./data/todos.json"),
+  DATABASE_URL: z.string().trim().min(1),
+  REDIS_URL: z.string().trim().min(1).optional(),
+  CACHE_TTL_SECONDS: z
+    .string()
+    .regex(/^[1-9][0-9]*$/)
+    .transform(Number)
+    .default(DEFAULT_CACHE_TTL_SECONDS),
 });
 
 async function start(): Promise<void> {
@@ -23,8 +31,14 @@ async function start(): Promise<void> {
     throw new Error(`Invalid environment configuration (${fields.join(", ")})`);
   }
 
-  const { JWT_SECRET, HOST, PORT, DATA_FILE } = result.data;
-  const store = await JsonStore.open(DATA_FILE);
+  const { JWT_SECRET, HOST, PORT, DATABASE_URL, REDIS_URL, CACHE_TTL_SECONDS } =
+    result.data;
+  const { db } = createDatabase(DATABASE_URL);
+  const redis = REDIS_URL ? new Redis(REDIS_URL) : undefined;
+  const store = new TodoStore(db, {
+    redis,
+    cacheTtlSeconds: CACHE_TTL_SECONDS,
+  });
   const server = createApp(store, { jwtSecret: JWT_SECRET }).listen(
     PORT,
     HOST,

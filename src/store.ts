@@ -1,47 +1,13 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { and, asc, count, desc, eq, or, sql } from "drizzle-orm";
+import type { Redis } from "ioredis";
 import { z } from "zod";
+import type { Database } from "./db/client.js";
+import { todoEvents, todos, users } from "./db/schema.js";
 
-const idSchema = z.number().int().positive();
-const userSchema = z.strictObject({
-  id: idSchema,
-  name: z.string().min(1),
-  email: z.email().transform((email) => email.toLowerCase()),
-  passwordHash: z.string().min(1),
-});
-const todoFieldsSchema = z.strictObject({
-  title: z.string().min(1),
-  description: z.string(),
-});
-const todoSchema = todoFieldsSchema.extend({ id: idSchema });
-const storedTodoSchema = todoSchema.extend({ userId: idSchema });
-const databaseSchema = z
-  .strictObject({
-    users: z.array(userSchema),
-    todos: z.array(storedTodoSchema),
-    nextUserId: idSchema,
-    nextTodoId: idSchema,
-  })
-  .refine(({ users, todos, nextUserId, nextTodoId }) => {
-    const userIds = new Set(users.map((user) => user.id));
-    const emails = new Set(users.map((user) => user.email));
-    const todoIds = new Set(todos.map((todo) => todo.id));
-
-    return (
-      userIds.size === users.length &&
-      emails.size === users.length &&
-      todoIds.size === todos.length &&
-      users.every((user) => user.id < nextUserId) &&
-      todos.every((todo) => todo.id < nextTodoId && userIds.has(todo.userId))
-    );
-  });
-
-export type User = z.infer<typeof userSchema>;
-export type TodoFields = z.infer<typeof todoFieldsSchema>;
-export type Todo = z.infer<typeof todoSchema>;
-type StoredTodo = z.infer<typeof storedTodoSchema>;
-type Database = z.infer<typeof databaseSchema>;
+export type User = typeof users.$inferSelect;
+export type NewUser = Pick<User, "name" | "email" | "passwordHash">;
+export type TodoFields = { title: string; description: string };
+export type Todo = TodoFields & { id: number };
 type OwnedTodoResult<T> = T | "forbidden" | undefined;
 type ListOptions = {
   page: number;
@@ -52,234 +18,234 @@ type ListOptions = {
 };
 type ListResult = { data: Todo[]; page: number; limit: number; total: number };
 
-function publicTodo({ id, title, description }: StoredTodo): Todo {
+export const DEFAULT_CACHE_TTL_SECONDS = 60;
+
+const cachedTodoSchema = z.object({
+  id: z.number(),
+  userId: z.number(),
+  title: z.string(),
+  description: z.string(),
+});
+type CachedTodo = z.infer<typeof cachedTodoSchema>;
+
+function publicTodo({ id, title, description }: CachedTodo): Todo {
   return { id, title, description };
 }
 
-function findOwnedTodo(
-  database: Database,
-  userId: number,
-  id: number,
-): OwnedTodoResult<StoredTodo> {
-  const todo = database.todos.find((item) => item.id === id);
-  if (!todo) return undefined;
-  return todo.userId === userId ? todo : "forbidden";
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (character) => `\\${character}`);
 }
 
-async function writeDatabase(
-  filePath: string,
-  database: Database,
-): Promise<void> {
-  const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
-
-  try {
-    const json = `${JSON.stringify(database, null, 2)}\n`;
-    await writeFile(temporaryPath, json, {
-      mode: 0o600,
-      flag: "wx",
-      flush: true,
-    });
-    await rename(temporaryPath, filePath);
-  } catch (error) {
-    await rm(temporaryPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
+export interface TodoStoreOptions {
+  redis?: Redis | undefined;
+  cacheTtlSeconds?: number | undefined;
+  onCacheError?: ((error: unknown) => void) | undefined;
 }
 
-function parseDatabase(json: string, filePath: string): Database {
-  try {
-    return databaseSchema.parse(JSON.parse(json));
-  } catch {
-    throw new Error(`Invalid JSON database at ${filePath}`);
-  }
-}
+export class TodoStore {
+  private readonly redis: Redis | undefined;
+  private readonly cacheTtlSeconds: number;
+  private readonly onCacheError: (error: unknown) => void;
 
-export class JsonStore {
-  private pending: Promise<void> = Promise.resolve();
-
-  private constructor(
-    private readonly filePath: string,
-    private database: Database,
-  ) {}
-
-  static async open(filePath: string): Promise<JsonStore> {
-    const path = resolve(filePath);
-    const json = await readFile(path, "utf8").catch((error: unknown) => {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        error.code === "ENOENT"
-      ) {
-        return undefined;
-      }
-      throw error;
-    });
-
-    if (json !== undefined) {
-      return new JsonStore(path, parseDatabase(json, path));
-    }
-
-    const database: Database = {
-      users: [],
-      todos: [],
-      nextUserId: 1,
-      nextTodoId: 1,
-    };
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    await writeDatabase(path, database);
-    return new JsonStore(path, database);
+  constructor(
+    private readonly db: Database,
+    options: TodoStoreOptions = {},
+  ) {
+    this.redis = options.redis;
+    this.cacheTtlSeconds = options.cacheTtlSeconds ?? DEFAULT_CACHE_TTL_SECONDS;
+    this.onCacheError =
+      options.onCacheError ??
+      ((error) =>
+        console.error(
+          "Cache error",
+          error instanceof Error ? error.message : "Unknown error",
+        ));
   }
 
-  findUserByEmail(email: string): User | undefined {
-    const normalizedEmail = email.toLowerCase();
-    return this.copyUser(
-      this.database.users.find((user) => user.email === normalizedEmail),
-    );
+  static cacheKey(todoId: number): string {
+    return `todo:${todoId}`;
   }
 
-  findUserById(id: number): User | undefined {
-    return this.copyUser(this.database.users.find((user) => user.id === id));
+  async findUserByEmail(email: string): Promise<User | undefined> {
+    const [user] = await this.db
+      .select()
+      .from(users)
+      .where(eq(users.email, email.toLowerCase()));
+    return user;
   }
 
-  createUser({
+  async findUserById(id: number): Promise<User | undefined> {
+    const [user] = await this.db.select().from(users).where(eq(users.id, id));
+    return user;
+  }
+
+  /** Returns undefined when the email is already registered. */
+  async createUser({
     email,
     name,
     passwordHash,
-  }: Omit<User, "id">): Promise<User | undefined> {
-    return this.change<User | undefined>((database) => {
-      const normalizedEmail = email.toLowerCase();
-      if (database.users.some((user) => user.email === normalizedEmail)) {
-        return { result: undefined };
-      }
-      if (database.nextUserId === Number.MAX_SAFE_INTEGER) {
-        throw new Error("User ID counter exhausted");
-      }
-
-      const user = {
-        id: database.nextUserId,
-        name,
-        email: normalizedEmail,
-        passwordHash,
-      };
-      return {
-        result: { ...user },
-        next: {
-          ...database,
-          users: [...database.users, user],
-          nextUserId: user.id + 1,
-        },
-      };
-    });
+  }: NewUser): Promise<User | undefined> {
+    const [user] = await this.db
+      .insert(users)
+      .values({ name, email: email.toLowerCase(), passwordHash })
+      .onConflictDoNothing({ target: users.email })
+      .returning();
+    return user;
   }
 
-  createTodo(
+  /** Inserts the todo and its audit event in one transaction. */
+  async createTodo(
     userId: number,
     { title, description }: TodoFields,
   ): Promise<Todo> {
-    return this.change((database) => {
-      if (!database.users.some((user) => user.id === userId)) {
-        throw new Error("Todo owner does not exist");
-      }
-      if (database.nextTodoId === Number.MAX_SAFE_INTEGER) {
-        throw new Error("Todo ID counter exhausted");
-      }
+    return this.db.transaction(async (tx) => {
+      const [todo] = await tx
+        .insert(todos)
+        .values({ userId, title, description })
+        .returning();
+      if (!todo) throw new Error("Todo insert returned no row");
 
-      const todo = { id: database.nextTodoId, title, description, userId };
-      return {
-        result: publicTodo(todo),
-        next: {
-          ...database,
-          todos: [...database.todos, todo],
-          nextTodoId: todo.id + 1,
-        },
-      };
+      await tx
+        .insert(todoEvents)
+        .values({ userId, todoId: todo.id, action: "created" });
+      return publicTodo(todo);
     });
   }
 
-  getTodo(userId: number, id: number): OwnedTodoResult<Todo> {
-    const todo = findOwnedTodo(this.database, userId, id);
-    return todo && todo !== "forbidden" ? publicTodo(todo) : todo;
+  async getTodo(userId: number, id: number): Promise<OwnedTodoResult<Todo>> {
+    const todo = await this.loadTodo(id);
+    if (!todo) return undefined;
+    return todo.userId === userId ? publicTodo(todo) : "forbidden";
   }
 
-  updateTodo(
+  async updateTodo(
     userId: number,
     id: number,
     { title, description }: TodoFields,
   ): Promise<OwnedTodoResult<Todo>> {
-    return this.change<OwnedTodoResult<Todo>>((database) => {
-      const current = findOwnedTodo(database, userId, id);
-      if (!current || current === "forbidden") return { result: current };
+    const result = await this.db.transaction(async (tx) => {
+      const [current] = await tx
+        .select({ userId: todos.userId })
+        .from(todos)
+        .where(eq(todos.id, id))
+        .for("update");
+      if (!current) return undefined;
+      if (current.userId !== userId) return "forbidden" as const;
 
-      const updated = { id, title, description, userId };
-      const todos = database.todos.map((todo) =>
-        todo.id === id ? updated : todo,
-      );
-      return { result: publicTodo(updated), next: { ...database, todos } };
+      const [updated] = await tx
+        .update(todos)
+        .set({ title, description })
+        .where(eq(todos.id, id))
+        .returning();
+      if (!updated) throw new Error("Todo update returned no row");
+
+      await tx
+        .insert(todoEvents)
+        .values({ userId, todoId: id, action: "updated" });
+      return publicTodo(updated);
     });
+    await this.evict(id);
+    return result;
   }
 
-  deleteTodo(userId: number, id: number): Promise<OwnedTodoResult<true>> {
-    return this.change<OwnedTodoResult<true>>((database) => {
-      const current = findOwnedTodo(database, userId, id);
-      if (!current || current === "forbidden") return { result: current };
+  async deleteTodo(userId: number, id: number): Promise<OwnedTodoResult<true>> {
+    const result = await this.db.transaction(async (tx) => {
+      const [current] = await tx
+        .select({ userId: todos.userId })
+        .from(todos)
+        .where(eq(todos.id, id))
+        .for("update");
+      if (!current) return undefined;
+      if (current.userId !== userId) return "forbidden" as const;
 
-      const todos = database.todos.filter((todo) => todo.id !== id);
-      return { result: true, next: { ...database, todos } };
+      await tx.delete(todos).where(eq(todos.id, id));
+      await tx
+        .insert(todoEvents)
+        .values({ userId, todoId: id, action: "deleted" });
+      return true as const;
     });
+    await this.evict(id);
+    return result;
   }
 
-  listTodos(
+  async listTodos(
     userId: number,
     { page, limit, search, sortBy, order }: ListOptions,
-  ): ListResult {
-    const query = search?.toLowerCase();
-    const todos = this.database.todos.filter(
-      (todo) =>
-        todo.userId === userId &&
-        (!query ||
-          todo.title.toLowerCase().includes(query) ||
-          todo.description.toLowerCase().includes(query)),
+  ): Promise<ListResult> {
+    const pattern = search ? `%${escapeLikePattern(search)}%` : undefined;
+    const where = and(
+      eq(todos.userId, userId),
+      pattern
+        ? or(
+            sql`${todos.title} ilike ${pattern}`,
+            sql`${todos.description} ilike ${pattern}`,
+          )
+        : undefined,
     );
 
-    const direction = order === "asc" ? 1 : -1;
-    if (sortBy === "title") {
-      todos.sort(
-        (a, b) => direction * a.title.localeCompare(b.title) || a.id - b.id,
-      );
-    } else {
-      todos.sort((a, b) => direction * (a.id - b.id));
+    const direction = order === "asc" ? asc : desc;
+    const orderBy =
+      sortBy === "title"
+        ? [direction(todos.title), asc(todos.id)]
+        : [direction(todos.id)];
+
+    const [rows, [totals]] = await Promise.all([
+      this.db
+        .select()
+        .from(todos)
+        .where(where)
+        .orderBy(...orderBy)
+        .limit(limit)
+        .offset((page - 1) * limit),
+      this.db.select({ total: count() }).from(todos).where(where),
+    ]);
+    return { data: rows.map(publicTodo), page, limit, total: totals?.total ?? 0 };
+  }
+
+  private async loadTodo(id: number): Promise<CachedTodo | undefined> {
+    const key = TodoStore.cacheKey(id);
+    const cached = await this.readCache(key);
+    if (cached) return cached;
+
+    const [todo] = await this.db.select().from(todos).where(eq(todos.id, id));
+    if (todo) await this.writeCache(key, todo);
+    return todo;
+  }
+
+  private async readCache(key: string): Promise<CachedTodo | undefined> {
+    if (!this.redis) return undefined;
+    try {
+      const json = await this.redis.get(key);
+      if (json === null) return undefined;
+      return cachedTodoSchema.parse(JSON.parse(json));
+    } catch (error) {
+      this.onCacheError(error);
+      return undefined;
     }
-
-    const offset = (page - 1) * limit;
-    return {
-      data: todos.slice(offset, offset + limit).map(publicTodo),
-      page,
-      limit,
-      total: todos.length,
-    };
   }
 
-  private copyUser(user: User | undefined): User | undefined {
-    return user && { ...user };
+  private async writeCache(key: string, todo: CachedTodo): Promise<void> {
+    if (!this.redis) return;
+    const { id, userId, title, description } = todo;
+    try {
+      await this.redis.set(
+        key,
+        JSON.stringify({ id, userId, title, description }),
+        "EX",
+        this.cacheTtlSeconds,
+      );
+    } catch (error) {
+      this.onCacheError(error);
+    }
   }
 
-  private change<T>(
-    mutate: (database: Database) => { result: T; next?: Database },
-  ): Promise<T> {
-    const operation = this.pending.then(async () => {
-      const { result, next } = mutate(this.database);
-      if (next) {
-        await writeDatabase(this.filePath, next);
-        this.database = next;
-      }
-      return result;
-    });
-
-    // Let later writes continue if this write fails.
-    this.pending = operation.then(
-      () => undefined,
-      () => undefined,
-    );
-    return operation;
+  private async evict(id: number): Promise<void> {
+    if (!this.redis) return;
+    try {
+      await this.redis.del(TodoStore.cacheKey(id));
+    } catch (error) {
+      this.onCacheError(error);
+    }
   }
 }
+

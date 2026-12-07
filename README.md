@@ -1,10 +1,10 @@
 # Todo List API
 
-REST API viết bằng Express 5 và TypeScript strict. Zod kiểm tra body, tham số đường dẫn và query. Người dùng và todo được lưu chung trong `data/todos.json` và được nạp lại khi khởi động. Mỗi thao tác ghi hoàn tất bằng cách thay thế file trong cùng thư mục. Chạy một tiến trình server cho mỗi file dữ liệu.
+REST API viết bằng Express 5 và TypeScript strict. Zod kiểm tra body, tham số đường dẫn và query. Người dùng và todo được lưu trong PostgreSQL qua Drizzle ORM, và `GET /todos/:id` được cache bằng Redis.
 
 ## Khởi động
 
-Yêu cầu Node.js 22.16 trở lên. Chạy các lệnh sau khi thiết lập dự án lần đầu để tạo `.env` với khóa ký ngẫu nhiên.
+Yêu cầu Node.js 22.16 trở lên, PostgreSQL và (tùy chọn) Redis. Chạy các lệnh sau khi thiết lập dự án lần đầu để tạo `.env` với khóa ký ngẫu nhiên, rồi thêm `DATABASE_URL` (và `REDIS_URL`) theo [.env.example](.env.example).
 
 ```bash
 npm ci
@@ -12,7 +12,7 @@ npm ci
 npm run dev
 ```
 
-API mặc định chạy tại `http://127.0.0.1:3000`. `JWT_SECRET` bắt buộc và cần ít nhất 32 ký tự. Xem các biến `JWT_SECRET`, `HOST`, `PORT` và `DATA_FILE` trong [.env.example](.env.example). Để chạy bản đã biên dịch, dùng `npm run build` rồi `npm start`.
+API mặc định chạy tại `http://127.0.0.1:3000`. `JWT_SECRET` bắt buộc và cần ít nhất 32 ký tự. `DATABASE_URL` bắt buộc. Xem các biến trong [.env.example](.env.example). Chạy `npm run db:migrate` trước lần khởi động đầu. Để chạy bản đã biên dịch, dùng `npm run build` rồi `npm start`.
 
 ## Endpoint
 
@@ -31,113 +31,31 @@ API mặc định chạy tại `http://127.0.0.1:3000`. `JWT_SECRET` bắt buộ
 - `page` mặc định là `1`. `limit` mặc định là `10` và tối đa là `100`. `search` tìm chuỗi con trong tiêu đề hoặc mô tả, không phân biệt hoa thường. `sortBy` nhận `id` hoặc `title`, mặc định là `id`. `order` nhận `asc` hoặc `desc`, mặc định là `asc`. Lọc và sắp xếp diễn ra trước khi phân trang. `total` là số todo khớp bộ lọc của người dùng.
 - Lỗi đầu vào trả `400` và mảng `errors` có `field` và `message`. Các lỗi khác trả `{ "message": "…" }`. Lỗi xử lý bất ngờ trả `500` với thông báo chung.
 
-## Bằng chứng tự đánh giá
+## Cơ sở dữ liệu và migration
 
-Các lệnh dưới đây dùng `curl` và `jq`. Dùng file dữ liệu mới để ID và số lượng khớp với ví dụ. Khởi động server, đợi dòng `Todo API listening` rồi tiếp tục trong cùng terminal.
+Dữ liệu nằm trong PostgreSQL, truy cập qua Drizzle ORM. Schema ở [src/db/schema.ts](src/db/schema.ts) có ba bảng.
 
-```bash
-npm run build
-DEMO_DIR=$(mktemp -d)
-DEMO_DB="$DEMO_DIR/todos.json"
-BASE=http://127.0.0.1:3100
-HOST=127.0.0.1 PORT=3100 DATA_FILE="$DEMO_DB" node --env-file=.env dist/server.js &
-DEMO_PID=$!
-```
+- `users` có ràng buộc unique trên `email`.
+- `todos` thuộc về một user qua khóa ngoại `user_id` (quan hệ một–nhiều, xóa user thì xóa todo). Index `todos_user_id_id_idx` trên `(user_id, id)` phục vụ mọi truy vấn lọc theo chủ sở hữu.
+- `todo_events` ghi lịch sử tạo, sửa, xóa todo. Mỗi thao tác ghi todo và ghi sự kiện chạy trong một transaction, nên lỗi ở bước hai không để lại todo ghi dở.
+
+Mọi thay đổi schema đi qua migration trong thư mục [drizzle](drizzle). Sửa `schema.ts`, chạy `npm run db:generate -- --name=<mô_tả>` để sinh file mới, rồi `npm run db:migrate` để áp dụng. Không sửa migration đã chạy. Cần đổi thì sinh migration mới.
 
 ```bash
-ALICE='{"name":"Alice","email":"alice@example.test","password":"demo-pass-123"}'
-BOB='{"name":"Bob","email":"bob@example.test","password":"demo-pass-123"}'
-curl -fsS "$BASE/register" -H 'Content-Type: application/json' -d "$ALICE" >/dev/null
-TOKEN_A=$(curl -fsS "$BASE/login" -H 'Content-Type: application/json' \
-  -d '{"email":"alice@example.test","password":"demo-pass-123"}' | jq -er '.token')
-TOKEN_B=$(curl -fsS "$BASE/register" -H 'Content-Type: application/json' -d "$BOB" | jq -er '.token')
-
-create_task() {
-  printf '{"title":"Task %02d","description":"Demo todo"}' "$1" |
-    curl -sS "$BASE/todos" -H "Authorization: Bearer $TOKEN_A" \
-      -H 'Content-Type: application/json' --data-binary @- "${@:2}"
-}
-
-ID=$(create_task 1 | jq -er '.id')
-for n in $(seq 2 12); do create_task "$n" --fail >/dev/null; done
+createdb todo_list_api
+npm run db:migrate
 ```
 
-### Validation và mã trạng thái
+## Cache Redis
+
+`GET /todos/:id` đọc qua Redis với key `todo:<id>` và TTL mặc định 60 giây (`CACHE_TTL_SECONDS`). Cache chỗ này vì đây là truy vấn đọc theo khóa chính được gọi lặp lại nhiều nhất trên cùng một todo, trong khi todo hiếm khi đổi. Danh sách `GET /todos` không cache vì tổ hợp tham số lọc, sắp xếp, phân trang quá nhiều và đã có index.
+
+Dữ liệu được phép cũ tối đa bằng TTL, tức 60 giây. Sửa hoặc xóa todo qua API sẽ xóa key ngay sau khi transaction commit, nên trường hợp thường gặp là không cũ. Dữ liệu chỉ cũ đến hết TTL khi lệnh xóa key lỗi, hoặc khi một lần đọc đang chạy song song với lần ghi nạp lại giá trị cũ ngay sau lệnh xóa. Redis lỗi hoặc không cấu hình (`REDIS_URL` trống) thì API đọc thẳng từ PostgreSQL. Ownership luôn được kiểm tra lại trên bản ghi lấy từ cache.
+
+Kiểm tra TTL sau khi gọi `GET /todos/1`.
 
 ```bash
-curl -sS -w '\nHTTP %{http_code}\n' "$BASE/todos" \
-  -H "Authorization: Bearer $TOKEN_A" -H 'Content-Type: application/json' \
-  -d '{"description":"No title"}'
-```
-
-```text
-{"message":"Validation failed","errors":[{"field":"title","message":"Invalid input: expected string, received undefined"}]}
-HTTP 400
-```
-
-| Lệnh curl | Mã trả về | Body |
-| --- | --- | --- |
-| `curl -sS -w '\n%{http_code}\n' "$BASE/todos"` | `401` | `{"message":"Unauthorized"}` |
-| `curl -sS -w '\n%{http_code}\n' "$BASE/todos/$ID" -H "Authorization: Bearer $TOKEN_B"` | `403` | `{"message":"Forbidden"}` |
-| `curl -sS -w '\n%{http_code}\n' "$BASE/todos/999999" -H "Authorization: Bearer $TOKEN_A"` | `404` | `{"message":"Not Found"}` |
-| `curl -sS -w '\n%{http_code}\n' "$BASE/register" -H 'Content-Type: application/json' -d "$ALICE"` | `409` | `{"message":"Email already registered"}` |
-
-`403` ở hàng thứ hai cho thấy token hợp lệ của Bob không có quyền đọc todo của Alice. Bộ kiểm thử cũng gửi `PUT` và `DELETE` bằng token của Bob và xác nhận cả hai trả `403`.
-
-### Mật khẩu trong file JSON
-
-```bash
-jq -c '.users[0]' "$DEMO_DB"
-```
-
-Bản ghi thu được từ dữ liệu demo. `passwordHash` gồm thuật toán, salt ngẫu nhiên và giá trị băm. [Hướng dẫn lưu mật khẩu của OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#scrypt)
-
-```json
-{"id":1,"name":"Alice","email":"alice@example.test","passwordHash":"scrypt$7263f3e7c20b4d538845a53ab01450a7$023357856fa5050ba0c65153664e55002c1044ad020245e662cc8e0dbad8f5cc"}
-```
-
-### Phân trang và lọc
-
-```bash
-curl -fsS "$BASE/todos?page=2&limit=10" -H "Authorization: Bearer $TOKEN_A"
-curl -fsS "$BASE/todos?search=task%201&sortBy=title&order=desc" \
-  -H "Authorization: Bearer $TOKEN_A"
-```
-
-Lệnh đầu trả `200` với hai todo cuối của 12 todo đã tạo. Lệnh thứ hai trả ba todo có ID `12`, `11`, `10` theo thứ tự đó.
-
-```json
-{"data":[{"id":11,"title":"Task 11","description":"Demo todo"},{"id":12,"title":"Task 12","description":"Demo todo"}],"page":2,"limit":10,"total":12}
-```
-
-### Phục hồi sau lỗi async
-
-Thực hiện trên file demo đang chạy. Tạm thay file bằng một thư mục để buộc thao tác `rename` trong handler tạo todo thất bại. Khôi phục file và gửi lại yêu cầu trên cùng tiến trình. [Xử lý lỗi async trong Express 5](https://expressjs.com/en/5x/guide/error-handling/)
-
-```bash
-mv "$DEMO_DB" "$DEMO_DB.backup"
-mkdir "$DEMO_DB"
-create_task 13 -w '\nHTTP %{http_code}\n'
-rmdir "$DEMO_DB"
-mv "$DEMO_DB.backup" "$DEMO_DB"
-create_task 13 -w '\nHTTP %{http_code}\n'
-```
-
-```text
-{"message":"Internal server error"}
-HTTP 500
-{"id":13,"title":"Task 13","description":"Demo todo"}
-HTTP 201
-```
-
-Khi kết thúc phiên demo, chạy `kill "$DEMO_PID"`.
-
-### Khóa ký và Git
-
-`.env.example` để `JWT_SECRET` trống. `.gitignore` bỏ qua `.env`, các biến thể `.env.*` và thư mục `data/`, đồng thời cho phép theo dõi `.env.example`. Quy tắc ignore đã được kiểm tra trong một Git repo tạm. Thư mục bàn giao hiện chưa có lịch sử Git và môi trường chưa có Gitleaks, nên mục quét lịch sử chưa được xác nhận. Sau khi có commit và Gitleaks, chạy lệnh sau. [Tài liệu lệnh `git` của Gitleaks](https://github.com/gitleaks/gitleaks#git)
-
-```bash
-gitleaks git --redact --log-opts='--all' .
+redis-cli -p 6380 TTL todo:1
 ```
 
 ## Kiểm thử tự động
@@ -148,4 +66,9 @@ npm run build
 npm test
 ```
 
-Bộ kiểm thử dùng file JSON tạm và gửi yêu cầu HTTP qua middleware Express. Khi môi trường cho phép, bộ kiểm thử chạy bằng TCP loopback. Sandbox bàn giao chặn TCP loopback, nên kết quả HTTP ở trên được ghi nhận bằng các luồng HTTP nội tiến trình của Node. Các lệnh curl là cách tái hiện trên máy có thể chạy server localhost.
+Bộ kiểm thử chạy trên PostgreSQL và Redis thật. `TEST_DATABASE_URL` (mặc định `postgres://mac@localhost:5432/todo_list_api_test`) được migrate khi bắt đầu và truncate trước mỗi test. `TEST_REDIS_URL` mặc định là `redis://127.0.0.1:6380`. Khi sandbox chặn TCP loopback, bộ kiểm thử gửi yêu cầu HTTP qua luồng nội tiến trình của Node.
+
+## Khóa ký và Git
+
+`.env.example` để `JWT_SECRET` trống. `.gitignore` bỏ qua `.env`, các biến thể `.env.*` và thư mục `data/`, đồng thời cho phép theo dõi `.env.example`.
+

@@ -1,17 +1,25 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { Duplex, PassThrough } from 'node:stream';
-import { test, type TestContext } from 'node:test';
+import { after, test, type TestContext } from 'node:test';
+import { asc, count, sql } from 'drizzle-orm';
+import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import { Redis } from 'ioredis';
 import jwt from 'jsonwebtoken';
 import { createApp } from '../src/app.js';
-import { JsonStore } from '../src/store.js';
+import { createDatabase } from '../src/db/client.js';
+import { todoEvents, todos, users } from '../src/db/schema.js';
+import { TodoStore, type TodoStoreOptions } from '../src/store.js';
 
 const password = 'demonstration-password';
+const databaseUrl = process.env.TEST_DATABASE_URL ?? 'postgres://mac@localhost:5432/todo_list_api_test';
+const redisUrl = process.env.TEST_REDIS_URL ?? 'redis://127.0.0.1:6380';
+
+const { pool, db } = createDatabase(databaseUrl);
+await migrate(db, { migrationsFolder: './drizzle' });
+after(() => pool.end());
 
 type RequestOptions = { method?: string; headers?: HeadersInit; body?: string };
 
@@ -62,8 +70,8 @@ async function requestInProcess(server: Server, path: string, options: RequestOp
   });
 }
 
-async function startApi(filePath: string, jwtSecret: string, errors: unknown[]) {
-  const store = await JsonStore.open(filePath);
+async function startApi(storeOptions: TodoStoreOptions, jwtSecret: string, errors: unknown[]) {
+  const store = new TodoStore(db, storeOptions);
   const app = createApp(store, { jwtSecret, onError: (error) => errors.push(error) });
   const server = createServer(app);
   server.listen(0, '127.0.0.1');
@@ -93,19 +101,12 @@ async function startApi(filePath: string, jwtSecret: string, errors: unknown[]) 
   };
 }
 
-async function createFixture(t: TestContext) {
-  const directory = await mkdtemp(join(tmpdir(), 'todo-api-'));
-  const filePath = join(directory, 'db.json');
+async function createFixture(t: TestContext, storeOptions: TodoStoreOptions = {}) {
+  await db.execute(sql`truncate users, todos, todo_events restart identity cascade`);
   const jwtSecret = randomBytes(32).toString('hex');
   const errors: unknown[] = [];
-  let api = await startApi(filePath, jwtSecret, errors);
-  t.after(async () => {
-    try {
-      await api.close();
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  });
+  let api = await startApi(storeOptions, jwtSecret, errors);
+  t.after(() => api.close());
 
   async function request(path: string, options: RequestOptions = {}) {
     return api.request(path, options);
@@ -122,7 +123,6 @@ async function createFixture(t: TestContext) {
   }
 
   return {
-    filePath,
     jwtSecret,
     errors,
     request,
@@ -130,7 +130,7 @@ async function createFixture(t: TestContext) {
     register,
     async restart() {
       await api.close();
-      api = await startApi(filePath, jwtSecret, errors);
+      api = await startApi(storeOptions, jwtSecret, errors);
     },
   };
 }
@@ -185,7 +185,7 @@ test('validates request bodies, URL parameters, and pagination before modifying 
 });
 
 test('registers and logs in with normalized email, and persists only a salted password hash', async (t) => {
-  const { filePath, register, request, restart, send } = await createFixture(t);
+  const { register, request, restart, send } = await createFixture(t);
   const firstToken = await register('  ALICE@Example.test  ');
   assert.equal((await send('/register', { name: 'Duplicate', email: 'alice@example.test', password })).status, 409);
   await register('bob@example.test');
@@ -195,15 +195,15 @@ test('registers and logs in with normalized email, and persists only a salted pa
   await expectJson(await send('/login', { email: 'missing@example.test', password }), 401,
     { message: 'Unauthorized' });
 
-  const rawData = await readFile(filePath, 'utf8');
-  const { users } = JSON.parse(rawData);
-  assert.equal(users.length, 2);
-  assert.equal(users[0].email, 'alice@example.test');
-  assert.match(users[0].passwordHash, /^scrypt\$/);
-  assert.match(users[1].passwordHash, /^scrypt\$/);
-  assert.notEqual(users[0].passwordHash, users[1].passwordHash);
-  assert.equal(Object.hasOwn(users[0], 'password'), false);
-  assert.equal(rawData.includes(password), false);
+  const storedUsers = await db.select().from(users).orderBy(asc(users.id));
+  assert.equal(storedUsers.length, 2);
+  const [alice, bob] = storedUsers;
+  assert.ok(alice && bob);
+  assert.equal(alice.email, 'alice@example.test');
+  assert.match(alice.passwordHash, /^scrypt\$/);
+  assert.match(bob.passwordHash, /^scrypt\$/);
+  assert.notEqual(alice.passwordHash, bob.passwordHash);
+  assert.equal(JSON.stringify(storedUsers).includes(password), false);
 
   const todo = { id: 1, title: 'Persistent todo', description: 'Saved before restart' };
   await expectJson(await send('/todos', { title: todo.title, description: todo.description }, firstToken), 201, todo);
@@ -339,24 +339,61 @@ test('serializes simultaneous writes and enforces email uniqueness under concurr
     { data: todos, page: 1, limit: 10, total: 8 });
 });
 
-test('returns 500 on an async write failure, preserves state, and accepts subsequent writes', async (t) => {
-  const { errors, filePath, register, request, send } = await createFixture(t);
-  const token = await register('recovery@example.test');
+test('rolls back the todo when the second write of the transaction fails', async (t) => {
+  const { errors, register, request, send } = await createFixture(t);
+  const token = await register('rollback@example.test');
   const headers = { authorization: `Bearer ${token}` };
-  const backup = `${filePath}.backup`;
   const payload = { title: 'Save after recovery', description: 'This write is retried' };
 
-  await rename(filePath, backup);
+  // The audit insert is the second write; make it fail after the todo insert succeeded.
+  await db.execute(sql`
+    create function fail_todo_event() returns trigger language plpgsql as
+    $$ begin raise exception 'forced failure on second write'; end $$`);
+  await db.execute(sql`
+    create trigger fail_todo_event before insert on todo_events
+    for each row execute function fail_todo_event()`);
   try {
-    await mkdir(filePath);
     await expectJson(await send('/todos', payload, token), 500, { message: 'Internal server error' });
     assert.equal(errors.length, 1);
+    const [todoRows] = await db.select({ total: count() }).from(todos);
+    const [eventRows] = await db.select({ total: count() }).from(todoEvents);
+    assert.equal(todoRows?.total, 0);
+    assert.equal(eventRows?.total, 0);
     await expectJson(await request('/todos', { headers }), 200, { data: [], page: 1, limit: 10, total: 0 });
   } finally {
-    await rm(filePath, { recursive: true, force: true });
-    await rename(backup, filePath);
+    await db.execute(sql`drop trigger fail_todo_event on todo_events`);
+    await db.execute(sql`drop function fail_todo_event()`);
   }
 
-  await expectJson(await send('/todos', payload, token), 201, { id: 1, ...payload });
-  await expectJson(await request('/todos/1', { headers }), 200, { id: 1, ...payload });
+  await expectJson(await send('/todos', payload, token), 201, { id: 2, ...payload });
+  const [eventRows] = await db.select({ total: count() }).from(todoEvents);
+  assert.equal(eventRows?.total, 1);
 });
+
+test('caches a todo in Redis with a TTL and evicts it on update and delete', async (t) => {
+  const redis = new Redis(redisUrl);
+  t.after(() => redis.quit());
+  const cacheTtlSeconds = 30;
+  const { register, request, send } = await createFixture(t, { redis, cacheTtlSeconds });
+  const token = await register('cache@example.test');
+  const headers = { authorization: `Bearer ${token}` };
+  const payload = { title: 'Cached', description: 'Read twice' };
+  await send('/todos', payload, token);
+
+  assert.equal(await redis.exists('todo:1'), 0);
+  await expectJson(await request('/todos/1', { headers }), 200, { id: 1, ...payload });
+  const ttl = await redis.ttl('todo:1');
+  assert.ok(ttl > 0 && ttl <= cacheTtlSeconds, `unexpected TTL ${ttl}`);
+
+  await db.execute(sql`update todos set title = 'Changed behind the cache' where id = 1`);
+  await expectJson(await request('/todos/1', { headers }), 200, { id: 1, ...payload });
+
+  const updated = { title: 'Updated', description: 'Through the API' };
+  await expectJson(await send('/todos/1', updated, token, 'PUT'), 200, { id: 1, ...updated });
+  assert.equal(await redis.exists('todo:1'), 0);
+  await expectJson(await request('/todos/1', { headers }), 200, { id: 1, ...updated });
+
+  assert.equal((await request('/todos/1', { headers, method: 'DELETE' })).status, 204);
+  assert.equal(await redis.exists('todo:1'), 0);
+});
+

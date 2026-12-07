@@ -11,7 +11,7 @@ import {
   signToken,
   verifyPassword,
 } from "./auth.js";
-import type { JsonStore } from "./store.js";
+import type { TodoStore } from "./store.js";
 import {
   HttpError,
   loginBody,
@@ -33,7 +33,7 @@ type AuthResponse = Response<unknown, AuthLocals>;
 const jsonBody = express.json({ limit: "32kb", inflate: false });
 
 export function createApp(
-  store: JsonStore,
+  store: TodoStore,
   { jwtSecret, onError = logError }: AppOptions,
 ) {
   const app = express();
@@ -50,7 +50,7 @@ export function createApp(
       req.body ?? {},
       "body",
     );
-    if (store.findUserByEmail(email))
+    if (await store.findUserByEmail(email))
       throw new HttpError(409, "Email already registered");
 
     const passwordHash = await hashPassword(password);
@@ -62,7 +62,7 @@ export function createApp(
 
   app.post("/login", authRateLimit, jsonBody, async (req, res) => {
     const { email, password } = validate(loginBody, req.body ?? {}, "body");
-    const user = store.findUserByEmail(email);
+    const user = await store.findUserByEmail(email);
     const correctPassword = await verifyPassword(password, user?.passwordHash);
     if (!user || !correctPassword) throw new HttpError(401, "Unauthorized");
 
@@ -70,9 +70,9 @@ export function createApp(
   });
 
   const todos = Router();
-  todos.use((req, res: AuthResponse, next) => {
+  todos.use(async (req, res: AuthResponse, next) => {
     const userId = authenticate(req.get("Authorization"), jwtSecret);
-    if (userId === undefined || !store.findUserById(userId)) {
+    if (userId === undefined || !(await store.findUserById(userId))) {
       res.set("WWW-Authenticate", "Bearer");
       throw new HttpError(401, "Unauthorized");
     }
@@ -86,14 +86,14 @@ export function createApp(
     res.location(`/todos/${todo.id}`).status(201).json(todo);
   });
 
-  todos.get("/", (req, res: AuthResponse) => {
+  todos.get("/", async (req, res: AuthResponse) => {
     const query = validate(todoQuery, req.query, "query");
-    res.json(store.listTodos(res.locals.userId, query));
+    res.json(await store.listTodos(res.locals.userId, query));
   });
 
-  todos.get("/:id", (req, res: AuthResponse) => {
+  todos.get("/:id", async (req, res: AuthResponse) => {
     const { id } = validate(todoParams, req.params, "params");
-    res.json(requireTodo(store.getTodo(res.locals.userId, id)));
+    res.json(requireTodo(await store.getTodo(res.locals.userId, id)));
   });
 
   todos.put("/:id", jsonBody, async (req: Request, res: AuthResponse) => {
