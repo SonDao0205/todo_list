@@ -37,3 +37,16 @@ export const todosRelations = relations(todos, ({ one }) => ({
   user: one(users, { fields: [todos.userId], references: [users.id] }),
 }));
 
+
+// Audit trail written in the same transaction as the todo it describes.
+export const todoEvents = pgTable("todo_events", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  todoId: integer("todo_id").notNull(),
+  action: text("action").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
