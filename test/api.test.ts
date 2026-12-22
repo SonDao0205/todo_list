@@ -11,6 +11,7 @@ import jwt from 'jsonwebtoken';
 import { createApp } from '../src/app.js';
 import { createDatabase } from '../src/db/client.js';
 import { todoEvents, todos, users } from '../src/db/schema.js';
+import { createCacheClient } from '../src/redis.js';
 import { TodoStore, type TodoStoreOptions } from '../src/store.js';
 
 const password = 'demonstration-password';
@@ -368,6 +369,27 @@ test('rolls back the todo when the second write of the transaction fails', async
   await expectJson(await send('/todos', payload, token), 201, { id: 2, ...payload });
   const [eventRows] = await db.select({ total: count() }).from(todoEvents);
   assert.equal(eventRows?.total, 1);
+});
+
+test('serves todos from PostgreSQL without stalling when Redis is unreachable', async (t) => {
+  const redis = createCacheClient('redis://127.0.0.1:1');
+  t.after(() => redis.disconnect());
+  const cacheErrors: unknown[] = [];
+  const { register, request, send } = await createFixture(t, {
+    redis,
+    onCacheError: (error) => cacheErrors.push(error),
+  });
+  const token = await register('no-cache@example.test');
+  const headers = { authorization: `Bearer ${token}` };
+  const payload = { title: 'Uncached', description: 'Redis is down' };
+  await send('/todos', payload, token);
+
+  const startedAt = performance.now();
+  await expectJson(await request('/todos/1', { headers }), 200, { id: 1, ...payload });
+  await expectJson(await send('/todos/1', payload, token, 'PUT'), 200, { id: 1, ...payload });
+  const elapsed = performance.now() - startedAt;
+  assert.ok(elapsed < 3_000, `requests took ${elapsed} ms`);
+  assert.ok(cacheErrors.length > 0);
 });
 
 test('caches a todo in Redis with a TTL and evicts it on update and delete', async (t) => {

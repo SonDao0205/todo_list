@@ -50,7 +50,7 @@ npm run db:migrate
 
 `GET /todos/:id` đọc qua Redis với key `todo:<id>` và TTL mặc định 60 giây (`CACHE_TTL_SECONDS`). Cache chỗ này vì đây là truy vấn đọc theo khóa chính được gọi lặp lại nhiều nhất trên cùng một todo, trong khi todo hiếm khi đổi. Danh sách `GET /todos` không cache vì tổ hợp tham số lọc, sắp xếp, phân trang quá nhiều và đã có index.
 
-Dữ liệu được phép cũ tối đa bằng TTL, tức 60 giây. Sửa hoặc xóa todo qua API sẽ xóa key ngay sau khi transaction commit, nên trường hợp thường gặp là không cũ. Dữ liệu chỉ cũ đến hết TTL khi lệnh xóa key lỗi, hoặc khi một lần đọc đang chạy song song với lần ghi nạp lại giá trị cũ ngay sau lệnh xóa. Redis lỗi hoặc không cấu hình (`REDIS_URL` trống) thì API đọc thẳng từ PostgreSQL. Ownership luôn được kiểm tra lại trên bản ghi lấy từ cache.
+Dữ liệu được phép cũ tối đa bằng TTL, tức 60 giây. Sửa hoặc xóa todo qua API sẽ xóa key ngay sau khi transaction commit, nên trường hợp thường gặp là không cũ. Dữ liệu chỉ cũ đến hết TTL khi lệnh xóa key lỗi, hoặc khi một lần đọc đang chạy song song với lần ghi nạp lại giá trị cũ ngay sau lệnh xóa. Redis lỗi hoặc không cấu hình (`REDIS_URL` trống) thì API đọc thẳng từ PostgreSQL. Mỗi lệnh Redis chỉ chờ tối đa 300 ms và không thử lại quá một lần ([src/redis.ts](src/redis.ts)), nên Redis chết không làm treo request. Ownership luôn được kiểm tra lại trên bản ghi lấy từ cache.
 
 Kiểm tra TTL sau khi gọi `GET /todos/1`.
 
