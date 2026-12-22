@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { createApp } from "./app.js";
-import { Redis } from "ioredis";
 import { createDatabase } from "./db/client.js";
+import { createCacheClient } from "./redis.js";
 import { DEFAULT_CACHE_TTL_SECONDS, TodoStore } from "./store.js";
 
 const configSchema = z.object({
@@ -34,7 +34,7 @@ async function start(): Promise<void> {
   const { JWT_SECRET, HOST, PORT, DATABASE_URL, REDIS_URL, CACHE_TTL_SECONDS } =
     result.data;
   const { db } = createDatabase(DATABASE_URL);
-  const redis = REDIS_URL ? new Redis(REDIS_URL) : undefined;
+  const redis = REDIS_URL ? createCacheClient(REDIS_URL) : undefined;
   const store = new TodoStore(db, {
     redis,
     cacheTtlSeconds: CACHE_TTL_SECONDS,
