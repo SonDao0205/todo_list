@@ -2,18 +2,23 @@
 
 Môi trường: PostgreSQL 17, Redis (instance riêng cổng 6380), drizzle-orm 0.45.4, drizzle-kit 0.31.11.
 
+| Phạm vi | Bằng chứng |
+| --- | --- |
+| Todo API: schema, migration | [PR #1](https://github.com/SonDao0205/todo_list/pull/1) (đã merge), [drizzle/](https://github.com/SonDao0205/todo_list/tree/main/drizzle) |
+| Todo API: Redis không làm treo request, script EXPLAIN | [PR #2](https://github.com/SonDao0205/todo_list/pull/2) |
+| Weather API: cache Redis có TTL | [weather_web_app PR #1](https://github.com/SonDao0205/weather_web_app/pull/1) |
+
 ## 1. Schema có quan hệ một–nhiều và ràng buộc unique
 
-- [ ] Link PR chứa file schema: **chưa có**. Repo chưa có remote nên mình chưa tạo PR. Các commit nằm trên nhánh hiện tại, file schema là [src/db/schema.ts](src/db/schema.ts). Điền link PR vào đây sau khi push.
-
-Nội dung đáp ứng.
-
-- Quan hệ một–nhiều: `todos.user_id` tham chiếu `users.id` (`ON DELETE CASCADE`), kèm `relations` của Drizzle (`users.todos` many, `todos.user` one).
+- [x] PR: https://github.com/SonDao0205/todo_list/pull/1
+- File schema: https://github.com/SonDao0205/todo_list/blob/main/src/db/schema.ts
+- Lưu ý: diff của PR #1 chỉ thêm một dòng chú thích vào file schema, vì nội dung schema đã được push thẳng lên `main` trước đó (commit `53a1e15`, `dd06c35`, `adde833`). Xem nội dung đầy đủ qua link file.
+- Một–nhiều: `todos.user_id` tham chiếu `users.id` (`ON DELETE CASCADE`), kèm `relations` của Drizzle.
 - Unique: `users.email` (`users_email_unique`).
 
-## 2. Mọi thay đổi schema đi qua migration, chạy một chiều, không sửa migration cũ
+## 2. Mọi thay đổi schema đi qua migration
 
-Có ba migration do `drizzle-kit generate` sinh ra, mỗi migration một commit riêng.
+- [x] Ba migration do `drizzle-kit generate` sinh ra, mỗi file chỉ có commit tạo ra nó.
 
 ```
 $ git log --oneline -- drizzle/0000_create_users_and_todos.sql
@@ -24,11 +29,9 @@ $ git log --oneline -- drizzle/0002_add_todos_user_id_index.sql
 adde833 Add composite index on todos(user_id, id)
 ```
 
-Mỗi file SQL chỉ có đúng một commit tạo ra nó. Không có migration `down`. Việc đổi schema (thêm bảng `todo_events`, thêm index) đều là migration mới.
-
 ## 3. Dựng lại database từ đầu chỉ bằng migration
 
-Database trống `todo_list_api_rebuild` (tạo bằng `createdb`), rồi chạy `npm run db:migrate`.
+- [x] Database mới tạo bằng `createdb`. Trước khi migrate, `\dt` trả về `Did not find any relations.`
 
 ```
 > todo-list-api@1.0.0 db:migrate
@@ -37,33 +40,19 @@ Database trống `todo_list_api_rebuild` (tạo bằng `createdb`), rồi chạy
 No config path provided, using default 'drizzle.config.ts'
 Reading config file '/Users/mac/Documents/Work/training/todo_list_api/drizzle.config.ts'
 Using 'pg' driver for database querying
-[⣷] applying migrations...[✓] migrations applied successfully!
+[⣷] applying migrations...[2K[1G[✓] migrations applied successfully!
 ```
 
-Schema kết quả (`\d todos`, `\d users`, bảng theo dõi migration).
+Schema sau khi migrate.
 
 ```
-Table "public.todos"
-   Column    |           Type           | Collation | Nullable |              Default              
--------------+--------------------------+-----------+----------+-----------------------------------
- id          | integer                  |           | not null | nextval('todos_id_seq'::regclass)
- user_id     | integer                  |           | not null | 
- title       | text                     |           | not null | 
- description | text                     |           | not null | 
- created_at  | timestamp with time zone |           | not null | now()
-Indexes:
-    "todos_pkey" PRIMARY KEY, btree (id)
-    "todos_user_id_id_idx" btree (user_id, id)
-Foreign-key constraints:
-    "todos_user_id_users_id_fk" FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-
-                                        Table "public.users"
-    Column     |           Type           | Collation | Nullable |              Default              
+Table "public.users"
+    Column     |           Type           | Collation | Nullable |              Default
 ---------------+--------------------------+-----------+----------+-----------------------------------
  id            | integer                  |           | not null | nextval('users_id_seq'::regclass)
- name          | text                     |           | not null | 
- email         | text                     |           | not null | 
- password_hash | text                     |           | not null | 
+ name          | text                     |           | not null |
+ email         | text                     |           | not null |
+ password_hash | text                     |           | not null |
  created_at    | timestamp with time zone |           | not null | now()
 Indexes:
     "users_pkey" PRIMARY KEY, btree (id)
@@ -72,149 +61,180 @@ Referenced by:
     TABLE "todo_events" CONSTRAINT "todo_events_user_id_users_id_fk" FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     TABLE "todos" CONSTRAINT "todos_user_id_users_id_fk" FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 
- id | has_hash |  created_at   
-----+----------+---------------
-  1 | t        | 1796637821520
-  2 | t        | 1796637878687
-  3 | t        | 1796637957883
-(3 rows)
+                                       Table "public.todos"
+   Column    |           Type           | Collation | Nullable |              Default
+-------------+--------------------------+-----------+----------+-----------------------------------
+ id          | integer                  |           | not null | nextval('todos_id_seq'::regclass)
+ user_id     | integer                  |           | not null |
+ title       | text                     |           | not null |
+ description | text                     |           | not null |
+ created_at  | timestamp with time zone |           | not null | now()
+Indexes:
+    "todos_pkey" PRIMARY KEY, btree (id)
+    "todos_user_id_id_idx" btree (user_id, id)
+Foreign-key constraints:
+    "todos_user_id_users_id_fk" FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+
+                                       Table "public.todo_events"
+   Column   |           Type           | Collation | Nullable |                 Default
+------------+--------------------------+-----------+----------+-----------------------------------------
+ id         | integer                  |           | not null | nextval('todo_events_id_seq'::regclass)
+ user_id    | integer                  |           | not null |
+ todo_id    | integer                  |           | not null |
+ action     | text                     |           | not null |
+ created_at | timestamp with time zone |           | not null | now()
+Indexes:
+    "todo_events_pkey" PRIMARY KEY, btree (id)
+Foreign-key constraints:
+    "todo_events_user_id_users_id_fk" FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ```
 
-## 4. Ghi vào hai bảng trong transaction
+## 4. Ghi hai bảng trong transaction
 
-`TodoStore.createTodo` (cũng như update, delete) ghi `todos` rồi `todo_events` trong `db.transaction`. Test `rolls back the todo when the second write of the transaction fails` trong [test/api.test.ts](test/api.test.ts) tạo trigger làm bước ghi `todo_events` thất bại, gọi `POST /todos` và kiểm tra.
+- [x] `createTodo`, `updateTodo`, `deleteTodo` ghi `todos` rồi `todo_events` trong `db.transaction`.
+- Test `rolls back the todo when the second write of the transaction fails` ([test/api.test.ts](test/api.test.ts)) dùng trigger làm bước ghi thứ hai thất bại. Test xác nhận response `500`, `todos` và `todo_events` đều có 0 bản ghi.
 
-- Response là `500`.
-- `count(*)` của `todos` bằng 0 và của `todo_events` bằng 0 (không có bản ghi todo ghi dở).
-- Sau khi gỡ trigger, ghi lại thành công và có đúng một sự kiện.
+Output `npm test`.
 
-`npm test` cho 9/9 test đạt.
+```
+✔ validates request bodies, URL parameters, and pagination before modifying data
+✔ registers and logs in with normalized email, and persists only a salted password hash
+✔ protects every todo operation and lets the owner create, read, update, and delete
+✔ rejects an expired token even when its signature and owner are valid
+✔ shares the authentication rate limit across registration and login for one client
+✔ filters the owner’s list before paginating and accepts an explicit sort order
+✔ serializes simultaneous writes and enforces email uniqueness under concurrency
+✔ rolls back the todo when the second write of the transaction fails
+✔ serves todos from PostgreSQL without stalling when Redis is unreachable
+✔ caches a todo in Redis with a TTL and evicts it on update and delete
+ℹ tests 10
+ℹ suites 0
+ℹ pass 10
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+```
 
-## 5. Index và đo trước, sau
+## 5. Index, đo trước và sau
 
-Dữ liệu mẫu 1.000 user và 300.000 todo (`generate_series`), đo cho user 42 (300 todo). Index `todos_user_id_id_idx` trên `(user_id, id)` ở migration 0002.
+- [x] Index `todos_user_id_id_idx` trên `(user_id, id)` (migration 0002). Dữ liệu mẫu 1.000 user, 300.000 todo, đo cho user 42. Lần đo "trước" drop index trong một transaction rồi rollback.
 
-| Truy vấn | Trước | Sau |
+Chạy lại bằng `psql -d <database trống đã migrate> -f scripts/explain.sql` ([scripts/explain.sql](scripts/explain.sql)).
+
+| Truy vấn (`where user_id = 42`) | Trước (ms) | Sau (ms) |
 | --- | --- | --- |
-| `count(*) where user_id = 42` | Parallel Seq Scan, 26,2 ms | Index Only Scan, 0,9 ms |
-| `where user_id = 42 order by title, id limit 10` | Parallel Seq Scan, 17,4 ms | Bitmap Index Scan, 1,7 ms |
-
-Truy vấn `order by id limit 10` đã nhanh từ trước (1,8 ms) vì planner đi theo khóa chính và lọc dần, nên mình đo hai truy vấn bên trên mà endpoint danh sách thực sự chạy.
+| `count(*)` | 7,715 | 0,051 |
+| `order by title, id limit 10` | 6,687 | 0,481 |
+| `order by id limit 10` (mặc định của `GET /todos`) | 0,563 | 0,009 |
 
 Trước khi có index.
 
 ```
-QUERY PLAN                                                           
---------------------------------------------------------------------------------------------------------------------------------
- Limit  (cost=0.42..242.86 rows=10 width=50) (actual time=0.029..1.743 rows=10 loops=1)
-   Buffers: shared hit=112
-   ->  Index Scan using todos_pkey on todos  (cost=0.42..11637.42 rows=480 width=50) (actual time=0.028..1.740 rows=10 loops=1)
-         Filter: (user_id = 42)
-         Rows Removed by Filter: 9031
-         Buffers: shared hit=112
- Planning:
-   Buffers: shared hit=73
- Planning Time: 0.378 ms
- Execution Time: 1.774 ms
+QUERY PLAN
+---------------------------------------------------------------------------------------------------------------------------------
+ Finalize Aggregate  (cost=5973.03..5973.04 rows=1 width=8) (actual time=6.802..7.702 rows=1 loops=1)
+   ->  Gather  (cost=5972.81..5973.02 rows=2 width=8) (actual time=6.726..7.699 rows=3 loops=1)
+         Workers Planned: 2
+         Workers Launched: 2
+         ->  Partial Aggregate  (cost=4972.81..4972.82 rows=1 width=8) (actual time=4.149..4.149 rows=1 loops=3)
+               ->  Parallel Seq Scan on todos  (cost=0.00..4972.50 rows=125 width=0) (actual time=0.039..4.138 rows=100 loops=3)
+                     Filter: (user_id = 42)
+                     Rows Removed by Filter: 99900
+ Planning Time: 0.087 ms
+ Execution Time: 7.715 ms
 (10 rows)
 
-                                                            QUERY PLAN                                                            
+                                                            QUERY PLAN
 ----------------------------------------------------------------------------------------------------------------------------------
- Finalize Aggregate  (cost=5647.22..5647.23 rows=1 width=8) (actual time=24.186..26.098 rows=1 loops=1)
-   Buffers: shared hit=3084
-   ->  Gather  (cost=5647.00..5647.21 rows=2 width=8) (actual time=24.035..26.089 rows=3 loops=1)
+ Limit  (cost=5975.22..5976.39 rows=10 width=59) (actual time=5.684..6.678 rows=10 loops=1)
+   ->  Gather Merge  (cost=5975.22..6004.39 rows=250 width=59) (actual time=5.683..6.676 rows=10 loops=1)
          Workers Planned: 2
          Workers Launched: 2
-         Buffers: shared hit=3084
-         ->  Partial Aggregate  (cost=4647.00..4647.01 rows=1 width=8) (actual time=12.468..12.469 rows=1 loops=3)
-               Buffers: shared hit=3084
-               ->  Parallel Seq Scan on todos  (cost=0.00..4646.50 rows=200 width=0) (actual time=0.092..12.358 rows=100 loops=3)
-                     Filter: (user_id = 42)
-                     Rows Removed by Filter: 99900
-                     Buffers: shared hit=3084
- Planning:
-   Buffers: shared hit=66
- Planning Time: 0.435 ms
- Execution Time: 26.158 ms
-(16 rows)
-
-                                                            QUERY PLAN                                                             
------------------------------------------------------------------------------------------------------------------------------------
- Limit  (cost=5650.85..5652.01 rows=10 width=50) (actual time=15.198..17.359 rows=10 loops=1)
-   Buffers: shared hit=3172
-   ->  Gather Merge  (cost=5650.85..5697.52 rows=400 width=50) (actual time=15.196..17.354 rows=10 loops=1)
-         Workers Planned: 2
-         Workers Launched: 2
-         Buffers: shared hit=3172
-         ->  Sort  (cost=4650.82..4651.32 rows=200 width=50) (actual time=11.909..11.910 rows=8 loops=3)
+         ->  Sort  (cost=4975.20..4975.51 rows=125 width=59) (actual time=4.414..4.414 rows=9 loops=3)
                Sort Key: title, id
                Sort Method: top-N heapsort  Memory: 26kB
-               Buffers: shared hit=3172
-               Worker 0:  Sort Method: top-N heapsort  Memory: 26kB
-               Worker 1:  Sort Method: top-N heapsort  Memory: 27kB
-               ->  Parallel Seq Scan on todos  (cost=0.00..4646.50 rows=200 width=50) (actual time=0.199..11.501 rows=100 loops=3)
+               Worker 0:  Sort Method: top-N heapsort  Memory: 27kB
+               Worker 1:  Sort Method: top-N heapsort  Memory: 26kB
+               ->  Parallel Seq Scan on todos  (cost=0.00..4972.50 rows=125 width=59) (actual time=0.015..4.244 rows=100 loops=3)
                      Filter: (user_id = 42)
                      Rows Removed by Filter: 99900
-                     Buffers: shared hit=3084
- Planning:
-   Buffers: shared hit=86
- Planning Time: 0.479 ms
- Execution Time: 17.420 ms
-(20 rows)
+ Planning Time: 0.075 ms
+ Execution Time: 6.687 ms
+(14 rows)
+
+                                                           QUERY PLAN
+--------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=0.42..400.52 rows=10 width=59) (actual time=0.010..0.559 rows=10 loops=1)
+   ->  Index Scan using todos_pkey on todos  (cost=0.42..11963.42 rows=299 width=59) (actual time=0.010..0.559 rows=10 loops=1)
+         Filter: (user_id = 42)
+         Rows Removed by Filter: 9031
+ Planning Time: 0.035 ms
+ Execution Time: 0.563 ms
+(6 rows)
 ```
 
 Sau khi có index.
 
 ```
-QUERY PLAN                                                                 
--------------------------------------------------------------------------------------------------------------------------------------------
- Aggregate  (cost=10.40..10.41 rows=1 width=8) (actual time=0.878..0.879 rows=1 loops=1)
-   Buffers: shared hit=1 read=4
-   ->  Index Only Scan using todos_user_id_id_idx on todos  (cost=0.42..9.65 rows=299 width=0) (actual time=0.560..0.845 rows=300 loops=1)
+QUERY PLAN
+--------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate  (cost=14.40..14.41 rows=1 width=8) (actual time=0.046..0.046 rows=1 loops=1)
+   ->  Index Only Scan using todos_user_id_id_idx on todos  (cost=0.42..13.65 rows=299 width=0) (actual time=0.030..0.038 rows=300 loops=1)
          Index Cond: (user_id = 42)
          Heap Fetches: 0
-         Buffers: shared hit=1 read=4
- Planning:
-   Buffers: shared hit=82 read=1
- Planning Time: 0.666 ms
- Execution Time: 0.924 ms
-(10 rows)
+ Planning Time: 0.089 ms
+ Execution Time: 0.051 ms
+(6 rows)
 
-                                                                 QUERY PLAN                                                                  
----------------------------------------------------------------------------------------------------------------------------------------------
- Limit  (cost=899.65..899.68 rows=10 width=50) (actual time=1.613..1.615 rows=10 loops=1)
-   Buffers: shared hit=310
-   ->  Sort  (cost=899.65..900.40 rows=299 width=50) (actual time=1.612..1.613 rows=10 loops=1)
+                                                                  QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=919.15..919.18 rows=10 width=59) (actual time=0.476..0.477 rows=10 loops=1)
+   ->  Sort  (cost=919.15..919.90 rows=299 width=59) (actual time=0.476..0.476 rows=10 loops=1)
          Sort Key: title, id
          Sort Method: top-N heapsort  Memory: 26kB
-         Buffers: shared hit=310
-         ->  Bitmap Heap Scan on todos  (cost=6.74..893.19 rows=299 width=50) (actual time=0.093..1.005 rows=300 loops=1)
+         ->  Bitmap Heap Scan on todos  (cost=10.74..912.69 rows=299 width=59) (actual time=0.037..0.215 rows=300 loops=1)
                Recheck Cond: (user_id = 42)
                Heap Blocks: exact=300
-               Buffers: shared hit=304
-               ->  Bitmap Index Scan on todos_user_id_id_idx  (cost=0.00..6.67 rows=299 width=0) (actual time=0.051..0.051 rows=300 loops=1)
+               ->  Bitmap Index Scan on todos_user_id_id_idx  (cost=0.00..10.66 rows=299 width=0) (actual time=0.017..0.017 rows=300 loops=1)
                      Index Cond: (user_id = 42)
-                     Buffers: shared hit=4
- Planning:
-   Buffers: shared hit=106
- Planning Time: 0.487 ms
- Execution Time: 1.650 ms
-(17 rows)
+ Planning Time: 0.015 ms
+ Execution Time: 0.481 ms
+(11 rows)
+
+                                                               QUERY PLAN
+-----------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=0.42..39.26 rows=10 width=59) (actual time=0.005..0.007 rows=10 loops=1)
+   ->  Index Scan using todos_user_id_id_idx on todos  (cost=0.42..1161.65 rows=299 width=59) (actual time=0.005..0.006 rows=10 loops=1)
+         Index Cond: (user_id = 42)
+ Planning Time: 0.012 ms
+ Execution Time: 0.009 ms
+(5 rows)
 ```
 
 ## 6. Cache Redis có TTL
 
-Cache `GET /todos/:id` với key `todo:<id>`, TTL 60 giây. Đoạn lý do và độ cũ tối đa nằm ở mục "Cache Redis" trong [README.md](README.md). Test `caches a todo in Redis with a TTL and evicts it on update and delete` kiểm tra TTL và việc xóa key.
-
-Server thật, sau khi đăng ký, tạo todo rồi `GET /todos/1`.
+- [x] Todo API: cache `GET /todos/:id`, TTL 60 giây. Lý do và độ cũ tối đa ở [README.md](README.md#cache-redis). Đo trên server đã build.
 
 ```
 $ redis-cli -p 6380 TTL todo:1
 60
+$ sleep 3; redis-cli -p 6380 TTL todo:1
+57
+```
+
+- [x] Weather API: cache `GET /api/weather`, TTL 12 giờ theo gợi ý của đề. Lý do và độ cũ tối đa ở [README của weather_web_app](https://github.com/SonDao0205/weather_web_app/blob/feat/redis-cache/README.md#cache-redis). Đo với Visual Crossing thật.
+
+```
+request 1: 200 1.118283s
+request 2: 200 0.006263s
+$ redis-cli -p 6380 TTL weather:location:london
+43200
+$ sleep 5; redis-cli -p 6380 TTL weather:location:london
+43195
 ```
 
 ## Điểm cần lưu ý
 
-- Redis cục bộ mặc định (cổng 6379) yêu cầu mật khẩu mà mình không có, nên dự án dùng một `redis-server` riêng ở cổng 6380 (`--save '' --appendonly no`, log ở `/tmp`). Dữ liệu trong đó mất khi tắt.
-- Database `todo_list_api` còn dữ liệu demo sau khi kiểm tra TTL. Dữ liệu mẫu 300.000 todo đã được xóa trước đó.
-
+- Redis mặc định cổng 6379 trên máy đòi mật khẩu, nên khi kiểm tra dùng instance riêng `redis-server --port 6380 --save '' --appendonly no`. `npm test` cần instance này đang chạy.
+- Ảnh chụp trình duyệt và DevTools Network của Weather API (checklist chặng trước, trong `docs/pull-request.md` của weather_web_app) chưa được bổ sung.
